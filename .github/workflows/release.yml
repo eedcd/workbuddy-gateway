@@ -1,0 +1,141 @@
+name: Build and Release
+
+# 提交到 main 或推送 v* 标签时自动构建全部平台二进制并发布 GitHub Release。
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build (windows-latest)
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+          cache: true
+
+      - name: Resolve version and tag
+        id: version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $match = Select-String -LiteralPath 'main.go' -Pattern 'version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $match) { throw '无法从 main.go 读取版本号' }
+          $version = $match.Matches[0].Groups[1].Value
+          if ('${{ github.ref_type }}' -eq 'tag') {
+            $tag = '${{ github.ref_name }}'
+          } else {
+            $tag = "v$version"
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "版本 $version，发布标签 $tag"
+
+      - name: Vet and test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:CGO_ENABLED = '0'
+          go vet ./...
+          if ($LASTEXITCODE -ne 0) { throw 'go vet 失败' }
+          go test ./...
+          if ($LASTEXITCODE -ne 0) { throw 'go test 失败' }
+
+      - name: Build all targets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\build.ps1 -SkipTests -OutputDir dist -Clean
+          if ($LASTEXITCODE -ne 0) { throw '构建失败' }
+          Get-ChildItem -LiteralPath dist | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: Verify artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expected = @(
+            'workbuddy-gateway-windows-386.exe'
+            'workbuddy-gateway-windows-amd64.exe'
+            'workbuddy-gateway-windows-arm64.exe'
+            'workbuddy-gateway-linux-386'
+            'workbuddy-gateway-linux-amd64'
+            'workbuddy-gateway-linux-armv7'
+            'workbuddy-gateway-linux-arm64'
+            'workbuddy-gateway-darwin-amd64'
+            'workbuddy-gateway-darwin-arm64'
+            'SHA256SUMS'
+            'build-manifest.json'
+            'config.example.json'
+          )
+          $missing = @($expected | Where-Object { -not (Test-Path -LiteralPath (Join-Path 'dist' $_)) })
+          if ($missing.Count -gt 0) { throw "缺少产物：$($missing -join ', ')" }
+          foreach ($file in $expected) {
+            $item = Get-Item -LiteralPath (Join-Path 'dist' $file)
+            if ($item.Length -eq 0) { throw "产物为空：$file" }
+          }
+          Write-Host "全部 $($expected.Count) 个产物校验通过"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.build.outputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          chmod +x dist/workbuddy-gateway-* 2>/dev/null || true
+          ls -l dist
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "发行版 $TAG 已存在，覆盖上传资产"
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "WorkBuddy Gateway $TAG" \
+              --target "$GITHUB_SHA" \
+              --generate-notes \
+              --latest
+          fi
+          gh release view "$TAG" --json tagName,name,url,assets --jq '{tag:.tagName,name:.name,url:.url,assets:[.assets[].name]}'
