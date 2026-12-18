@@ -342,7 +342,7 @@ func postAgentTool(r *http.Request, payload []byte, auth *StoredAuth, prof *upst
 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 			callErr.err = fmt.Errorf("上游拒绝本次请求（HTTP %d）", resp.StatusCode)
 		}
-		callErr.authInvalid = isAuthFailure(resp.StatusCode, string(raw))
+		callErr.authInvalid = isAuthFailureWithHeaders(resp.StatusCode, resp.Header, string(raw))
 		callErr.noFailover = parseRestrictionEnvelope(raw).usesCode()
 		return nil, callErr
 	}
@@ -357,7 +357,7 @@ func postAgentTool(r *http.Request, payload []byte, auth *StoredAuth, prof *upst
 		if isAccountRestrictionPayload(raw) {
 			return nil, &webSearchSearchError{status: http.StatusForbidden, err: errUpstreamAccountRestricted}
 		}
-		return nil, &webSearchSearchError{status: http.StatusBadRequest, err: &webSearchUpstreamError{code: code, msg: webSearchUpstreamMessage(obj)}, authInvalid: isAuthFailure(resp.StatusCode, string(raw))}
+		return nil, &webSearchSearchError{status: http.StatusBadRequest, err: &webSearchUpstreamError{code: code, msg: webSearchUpstreamMessage(obj)}, authInvalid: isAuthFailureWithHeaders(resp.StatusCode, resp.Header, string(raw))}
 	}
 	return obj, nil
 }
@@ -452,8 +452,11 @@ func executeWebTool(r *http.Request, traceID, label string, call webToolCall) (m
 		return nil, nil, nil
 	}
 	attempted := make(map[*Account]bool, poolSize)
+	// 上游确认登录态被吊销时先强制续期再重试同一账号，因此给循环留出额外轮次；每个账号最多自愈一次。
+	maxAttempts := poolSize * 2
+	healBudget := poolSize
 	var lastErr *webSearchSearchError
-	for attempt := 0; attempt < poolSize; attempt++ {
+	for attempt := 0; attempt < maxAttempts; attempt++ {
 		acc := nextWebSearchAccount(attempted)
 		if acc == nil {
 			break
@@ -481,6 +484,13 @@ func executeWebTool(r *http.Request, traceID, label string, call webToolCall) (m
 			markAccountRestricted(r, acc, requestIDFor(r), "")
 			return nil, acc, callErr
 		case callErr.authInvalid:
+			if healBudget > 0 && healAccountAfterAuthReject(acc, callErr.status, traceID) {
+				healBudget--
+				delete(attempted, acc)
+				log.Printf("[%s] traceId=%s 阶段=上游鉴权 账号=%s HTTP=%d 结果=强制续期成功，重试同一账号 业务影响=不标记登录失效",
+					label, traceID, baseNameOf(acc), callErr.status)
+				continue
+			}
 			markAccountLoginInvalid(acc, "上游确认登录失效，请重新登录", traceID)
 			log.Printf("[%s] traceId=%s 阶段=上游鉴权 账号=%s HTTP=%d 结果=确认登录失效 业务影响=停止调度并保留凭据，本请求尝试其他账号",
 				label, traceID, baseNameOf(acc), callErr.status)
@@ -496,7 +506,8 @@ func executeWebTool(r *http.Request, traceID, label string, call webToolCall) (m
 			log.Printf("[%s] traceId=%s 阶段=上游调用 账号=%s 状态码=429 结果=冷却并切换 原因=%s", label, traceID, baseNameOf(acc), safeDebugError(callErr))
 			continue
 		case callErr.status == http.StatusUnauthorized || callErr.status == http.StatusForbidden:
-			log.Printf("[%s] traceId=%s 阶段=上游鉴权 账号=%s HTTP=%d 结果=未确认登录失效 业务影响=仅本请求尝试其他账号，凭据与调度状态不变",
+			noteAccountAuthReject(acc, callErr.status)
+			log.Printf("[%s] traceId=%s 阶段=上游鉴权 账号=%s HTTP=%d 结果=未确认登录失效 业务影响=仅本请求尝试其他账号，凭据与调度状态不变，已安排续期保活复核",
 				label, traceID, baseNameOf(acc), callErr.status)
 			continue
 		case callErr.status == 0 || (callErr.status >= 500 && callErr.status < 600):

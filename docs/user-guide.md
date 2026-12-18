@@ -89,7 +89,9 @@
 - **免费/收费学习**：按「账号 + 模型」从响应 `usage.credit` 学习；`credit=0` 且样本足够（`total_tokens ≥ 100`）才判定免费，避免小样本误判。
 - **国内站每日自动签到**：正常运行时每个国内个人账号每天在北京时间 `08:00–09:30` 独立随机签到；`08:00` 后启动或重启时，今天仍待签且未尝试的账号立即开始依次补签，前一请求完成后至少间隔 1 分钟。失败账号仍只在 `09:30–10:00` 重试一次；凭据热加载不直接触发补签，国际站及企业账号跳过。
 - **凭据热加载（免重启）**：默认每 5 秒扫描凭据来源，新增 / 更新 / 删除凭据免重启生效。
-- **登录失效自动停用**：仅在上游明确返回会话或令牌失效时停止调度并写入失效标记，保留凭据文件。普通 401/403 不判为登录失效。
+- **登录失效自动停用**：仅在上游明确返回会话或令牌失效时停止调度并写入失效标记，保留凭据文件。普通 401/403 不判为登录失效。判定依据包括响应正文里的 `12153` / `invalid_grant` / `refresh token revoked` 等信号，以及 `WWW-Authenticate` 响应头里的 `invalid_token` / `Session has been revoked`——会话被上游吊销时正文往往只是一段 HTML 或空，只有响应头能说明问题。
+- **拒绝后先自愈再判失效**：模型转发与搜索/抓取遇到已确认的登录态拒绝时，先强制刷新一次凭据并用新 Token 重试同一账号；只有续期本身也被上游拒绝，才把账号标记为「登录失效」。同一账号的自愈有 30 秒节流，一次请求内每个账号最多自愈一次。
+- **未确认的 401/403 会留痕**：正文与响应头都没有吊销信号时仍不改调度状态，但会记录拒绝时间与状态码，让下一次续期保活把这批账号一起复核，不再因为「20 小时内刚续期过」而被跳过。
 - **后台自动续期**：每 5 分钟检查 Token，距过期不足 15 分钟自动刷新并写回凭据文件；另可按 `-keepalive-hours` 在固定时刻主动刷新全部账号（默认每天 22:00），避免长期空闲账号静默失效。
 - **流式分片规范化**：把上游每个分片携带的 `finish_reason:""` 归一化为 `null`，避免 Anthropic 翻译层误判 `stop_reason` 导致工具不执行。
 - **工具调用序列自愈**：出站前按 `tool_call_id` 修复并行调用中夹入 message 的历史结构，合并 Responses API 拆散的并行调用，并删除无配对调用、孤儿或重复结果，避免国际站返回 `11148 tool_call_sequence_broken`。
@@ -374,8 +376,9 @@ workbuddy-gateway serve -keepalive-hours ""
 
 - **只调刷新接口**，不请求模型、不消耗额度、不产生对话记录。
 - **串行 + 节流**：账号之间间隔 1 秒逐个刷新，避免批量并发刷新形成机器特征。
-- **启动补跑**：距上次成功续期超过 20 小时的账号，在服务启动 90 秒后补做一轮，避免重启错过时刻。
-- **续期失败保留凭据**：网络错误、5xx 和未明确确认失效的 401/403 只记录失败次数，后续仍会尝试续期。上游明确返回会话失效（如 `12153` / `invalid_grant` / `refresh token revoked`）时，立即停止调度并标记「登录失效」，不删除凭据。重新登录后自动恢复。
+- **启动补跑**：距上次成功续期超过 20 小时的账号，在服务启动 90 秒后补做一轮，避免重启错过时刻。最近被上游以 401/403 拒绝过登录态的账号即使刚续期过也进入补跑名单，用一次真实续期确认会话是否仍然有效。
+- **续期失败保留凭据**：网络错误、5xx 和未明确确认失效的 401/403 只记录失败次数，后续仍会尝试续期。上游明确返回会话失效（如 `12153` / `invalid_grant` / `refresh token revoked`，或响应头带 `WWW-Authenticate: ... error="invalid_token"`）时，立即停止调度并标记「登录失效」，不删除凭据。重新登录后自动恢复。
+- **失效即提醒**：账号一旦被判定登录失效，日志会打印处理建议（`workbuddy-gateway login -auth <凭据文件>`），网页控制台「账号告警」出现红色「紧急」条目，`/health` 也会带上 `auth_invalid_count`、`accounts_needing_login` 与 `action_required`，直到凭据写回后自动消失。重启网关时同样会把上次进程留下的失效账号重新提示一遍。
 - **记录续期元数据**：刷新成功后把 `refreshExpiresAt`、`lastRefreshTime` 写回凭据文件，`status` 与 `monitor` 会显示刷新令牌到期时间，并在剩余不足 7 天或已过期时给出重新登录提醒。
 - **不掩盖问题**：刷新成功但访问令牌期限没有顺延时会单独告警，提示该账号可能已接近上游的登录态上限。
 
@@ -586,7 +589,7 @@ workbuddy-gateway serve -models-refresh 0
 | POST | `/v1/messages` | Anthropic Messages API（Claude Code 直连，内部转 Chat 走同一条上游管线） |
 | POST | `/v1/messages/count_tokens` | Anthropic 令牌计数（本地估算，CJK 1 token/字、ASCII 4 字符/token） |
 | GET | `/v1/models`、`/models` | 模型列表，响应头 `X-Model-Source` 标注来源 |
-| GET | `/health`、`/ping` | 健康检查，返回 `version`、`model_count`、`model_source` |
+| GET | `/health`、`/ping` | 健康检查，返回 `version`、`model_count`、`model_source`，以及 `auth_invalid_count`（有账号登录失效时另带 `accounts_needing_login`、`action_required`） |
 | POST | `/admin/probe` | 供 `probe` 命令调用，**仅接受回环来源** |
 | GET | `/ui/` | 网页控制台静态页面（独立端口，仅 `-webui` 启用时存在） |
 | GET | `/admin/api/*` | 网页控制台数据接口（独立端口，仅 `-webui` 启用时存在，需管理 Key） |
@@ -988,7 +991,7 @@ workbuddy4.json        intl   hy3      paid     0.42    820     usage.credit=0.4
 | `unknown` | 未返回 `credit`，或 `credit=0` 但样本过小 |
 | `quota` | `14018` 额度耗尽，记为该账号该模型收费并阻断该模型 |
 | `rate_limited` | `6004` 模型级限流，只冷却该模型 |
-| `auth_failed` | 授权失效（probe 不会自动禁用账号） |
+| `auth_failed` | 授权失效（正文或 `WWW-Authenticate` 已确认吊销；probe 只报不自动禁用账号） |
 | `skipped` | 账号失效或无凭据 |
 | `error` | 网络 / 协议错误 |
 

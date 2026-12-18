@@ -515,6 +515,10 @@ type Account struct {
 	// 续期失败计数（仅内存，重启清零）：单次失败可能是上游抖动，连续失败才判定登录态失效。
 	RefreshFailCount int
 	LastRefreshError string
+	// 上游最近一次以 HTTP 401/403 拒绝本账号的时间与状态码（仅内存，重启清零）。
+	// 用于两件事：一是判定保活补跑是否需要重新验证该账号，二是给强制续期做节流。
+	LastAuthRejectAt     int64
+	LastAuthRejectStatus int
 }
 
 const (
@@ -1303,6 +1307,8 @@ func reloadAccountsResult(trace string) (bool, error) {
 		existing.AuthInvalid = false
 		existing.RefreshFailCount = 0
 		existing.LastRefreshError = ""
+		existing.LastAuthRejectAt = 0
+		existing.LastAuthRejectStatus = 0
 		existing.DisabledReason = ""
 		existing.CooldownUntil = time.Time{}
 		existing.CooldownMsg = ""
@@ -1615,6 +1621,8 @@ func markAccountLoginInvalid(acc *Account, reason, trace string) {
 		}
 	}
 	log.Printf("[Auth] 账号 %s 登录失效，已立即停止调度；凭据保留，请重新登录 traceId=%s 判定依据=%s", path, trace, reason)
+	log.Printf("[Auth] traceId=%s 账号=%s 处理建议=执行 workbuddy-gateway login -auth %s 重新扫码；控制台「账号告警」与 /health 的 accounts_needing_login 会持续提示，直到凭据写回后自动恢复",
+		trace, path, path)
 	if err := writeStatusSnapshot(); err != nil {
 		log.Printf("[Auth] traceId=%s 账号=%s 阶段=刷新状态快照 结果=失败 错误=%v 业务影响=界面需等待下次刷新", trace, path, err)
 	}
@@ -1943,6 +1951,9 @@ func refreshAccountToken(acc *Account, reason, trace string) error {
 		acc.fingerprint = fingerprint
 		acc.RefreshFailCount = 0
 		acc.LastRefreshError = ""
+		// 续期成功说明登录态已恢复：清掉上游拒绝记录，下次拒绝可以立即再自愈。
+		acc.LastAuthRejectAt = 0
+		acc.LastAuthRejectStatus = 0
 	}
 	accountMu.Unlock()
 	newExpiresAt := refreshed.Auth.ExpiresAt
@@ -3242,6 +3253,9 @@ func runServe() {
 			}
 			_ = ensureValidTokenFor(acc, newTraceID())
 		}
+		// 上次进程运行期间被判定失效的账号，启动时就把「需要重新登录」说清楚，
+		// 不要等用户去翻控制台才发现。
+		logAccountsNeedingLogin(newTraceID())
 	}
 
 	restoreRateUsageFromAccounts()
@@ -3600,7 +3614,11 @@ func upstreamChat(w http.ResponseWriter, r *http.Request, reqID uint64, modelNam
 			fmt.Sprintf("上游拒绝请求（HTTP %d），未确认登录失效", lastUnconfirmedStatus))
 	}
 	attempted := make(map[*Account]bool, poolSize)
-	for attempt := 0; attempt < poolSize; attempt++ {
+	// 上游拒绝登录态时会先强制续期再重试同一账号，因此给循环留出额外轮次；
+	// 每个账号最多自愈一次，避免上游持续 401 时反复打刷新接口。
+	maxAttempts := poolSize * 2
+	healBudget := poolSize
+	for attempt := 0; attempt < maxAttempts; attempt++ {
 		acc, selection, err := nextAccountForModel(modelName, attempted)
 		if err != nil {
 			if errors.Is(err, errModelAccountPolicy) {
@@ -3772,15 +3790,32 @@ func upstreamChat(w http.ResponseWriter, r *http.Request, reqID uint64, modelNam
 				continue // 尝试下一个账号
 			}
 
-			if isAuthFailure(resp.StatusCode, errStr) {
-				lastAccountErr = fmt.Sprintf("上游确认登录失效（HTTP %d），请重新登录", resp.StatusCode)
-				markAccountLoginInvalid(acc, lastAccountErr, traceID)
-				continue
-			}
+			// 登录态判定同时看正文与响应头：上游吊销会话时返回
+			// 401 + WWW-Authenticate: Bearer realm="copilot", error="invalid_token",
+			// error_description="Session has been revoked, please login again"，
+			// 正文可能是 HTML 甚至为空，只看正文会漏判。
+			authFailure := isAuthFailureWithHeaders(resp.StatusCode, resp.Header, errStr)
 			// 非账号风控的 11140（如内容审核）保持原样返回，不应通过换号重试。
-			if authRejection && !parseRestrictionEnvelope(errBody).usesCode() {
+			if authFailure || (authRejection && !parseRestrictionEnvelope(errBody).usesCode()) {
+				// 先自愈：强制续期一次，成功就用新凭据重试同一账号。
+				if authFailure && healBudget > 0 && healAccountAfterAuthReject(acc, resp.StatusCode, traceID) {
+					healBudget--
+					delete(attempted, acc)
+					log.Printf("[模型鉴权判定] traceId=%s requestId=%d 账号=%s HTTP=%d 结果=强制续期成功，重试同一账号 业务影响=不标记登录失效",
+						traceID, reqID, acc.Path, resp.StatusCode)
+					continue
+				}
+				if authFailure {
+					lastAccountErr = fmt.Sprintf("上游确认登录失效（HTTP %d），请重新登录", resp.StatusCode)
+					markAccountLoginInvalid(acc, lastAccountErr, traceID)
+					continue
+				}
+				// 无法从正文和响应头确认登录失效（如被中间层改写的 401 页面）：
+				// 本请求换号，但留下拒绝记录，让续期保活对该账号强制续期复核，
+				// 而不是像以前那样什么都不做、任由死令牌一直打上游。
+				noteAccountAuthReject(acc, resp.StatusCode)
 				lastUnconfirmedStatus = resp.StatusCode
-				log.Printf("[模型鉴权判定] traceId=%s requestId=%d 账号=%s HTTP=%d 结果=未确认登录失效 业务影响=仅本请求跳过该账号，凭据与调度状态不变",
+				log.Printf("[模型鉴权判定] traceId=%s requestId=%d 账号=%s HTTP=%d 结果=未确认登录失效 业务影响=仅本请求跳过该账号，凭据与调度状态不变，已安排续期保活复核",
 					traceID, reqID, acc.Path, resp.StatusCode)
 				continue
 			}
@@ -4234,14 +4269,23 @@ func handleModels(w http.ResponseWriter, r *http.Request) {
 
 func handleHealth(w http.ResponseWriter, r *http.Request) {
 	modelIDs, source := mergedModelIDs()
+	// 账号登录态单独上报：网关进程本身健康不代表还能调用上游，会话被吊销时
+	// 只有这里能一眼看出「需要重新登录」。
+	needingLogin := accountsNeedingLogin()
+	resp := map[string]any{
+		"status":             "healthy",
+		"timestamp":          time.Now().Unix(),
+		"version":            version,
+		"model_count":        len(modelIDs),
+		"model_source":       modelSourceLabel(source),
+		"auth_invalid_count": len(needingLogin),
+	}
+	if len(needingLogin) > 0 {
+		resp["accounts_needing_login"] = needingLogin
+		resp["action_required"] = "账号登录态已失效，请执行 workbuddy-gateway login -auth <凭据文件> 重新登录；凭据写回后网关会自动恢复调度"
+	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"status":       "healthy",
-		"timestamp":    time.Now().Unix(),
-		"version":      version,
-		"model_count":  len(modelIDs),
-		"model_source": modelSourceLabel(source),
-	})
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 func handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -4407,20 +4451,23 @@ func doJSONContext(ctx context.Context, client *http.Client, method, fullURL str
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode >= 400 {
-		return nil, resp.StatusCode, &upstreamJSONError{body: raw, message: fmt.Sprintf("http_error: upstream %d: %s", resp.StatusCode, raw)}
+		return nil, resp.StatusCode, &upstreamJSONError{body: raw, header: resp.Header, message: fmt.Sprintf("http_error: upstream %d: %s", resp.StatusCode, raw)}
 	}
 	var env apiEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return nil, resp.StatusCode, fmt.Errorf("解析上游 JSON 失败: %w", err)
 	}
 	if env.Code != 0 {
-		return nil, resp.StatusCode, &upstreamJSONError{body: raw, message: fmt.Sprintf("code=%d msg=%s", env.Code, env.Msg)}
+		return nil, resp.StatusCode, &upstreamJSONError{body: raw, header: resp.Header, message: fmt.Sprintf("code=%d msg=%s", env.Code, env.Msg)}
 	}
 	return env.Data, resp.StatusCode, nil
 }
 
 type upstreamJSONError struct {
-	body    json.RawMessage
+	body json.RawMessage
+	// header 保留上游响应头：会话被吊销时正文可能是 HTML 或空，只有
+	// WWW-Authenticate 里的 invalid_token 能说明问题。
+	header  http.Header
 	message string
 }
 

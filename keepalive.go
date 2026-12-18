@@ -142,10 +142,21 @@ func refreshTokenExpiry(tokens StoredTokens) (time.Time, string, bool) {
 	return time.Time{}, "", false
 }
 
-// isKeepaliveOverdue 判断账号是否久未成功续期，需要在启动时补跑一次。
+// isKeepaliveOverdue 判断账号是否需要在启动补跑时重新验证一次。
+//
+// 两个条件任一成立即视为需要补跑：
+//   - 距上次成功续期超过 keepaliveOverdueAfter（原有规则）；
+//   - 上游最近以 401/403 拒绝过该账号且尚未续期成功（LastAuthRejectAt>0）。
+//
+// 只按「上次成功续期时间」判断会漏掉会话已被上游吊销的账号：它可能几分钟前刚
+// 续期成功，但当前令牌已被吊销，补跑会被误判为「无需补跑」而永远不自愈。
+// 调用方需持有 accountMu（或独占访问 acc），此函数自身不加锁。
 func isKeepaliveOverdue(acc *Account, now time.Time) bool {
 	if acc == nil || acc.Auth == nil {
 		return false
+	}
+	if acc.LastAuthRejectAt > 0 {
+		return true
 	}
 	last := acc.Auth.Auth.LastRefreshTime
 	if last <= 0 {
@@ -175,21 +186,26 @@ func keepaliveLoop() {
 		now := time.Now()
 		accountMu.Lock()
 		overdue := 0
+		rejected := 0
 		for _, acc := range accounts {
 			if acc.Disabled || acc.Auth == nil {
 				continue
 			}
 			if isKeepaliveOverdue(acc, now) {
 				overdue++
+				if acc.LastAuthRejectAt > 0 {
+					rejected++
+				}
 			}
 		}
 		accountMu.Unlock()
 		if overdue == 0 {
 			logScheduledTask("keepalive_catchup", "completed", "skipped", newTraceID(), now, time.Time{}, "全部账号近期已续期，无需补跑")
-			log.Printf("[续期保活] 阶段=启动补跑 结果=跳过 原因=全部账号均在 %v 内成功续期过", keepaliveOverdueAfter)
+			log.Printf("[续期保活] 阶段=启动补跑 结果=跳过 原因=全部账号均在 %v 内成功续期过，且没有被上游拒绝过登录态", keepaliveOverdueAfter)
 			return
 		}
-		log.Printf("[续期保活] 阶段=启动补跑 待续期账号=%d 原因=距上次成功续期超过 %v 或从未续期 说明=服务已稳定，开始补做一轮", overdue, keepaliveOverdueAfter)
+		log.Printf("[续期保活] 阶段=启动补跑 待续期账号=%d 其中被上游拒绝过=%d 原因=距上次成功续期超过 %v、从未续期，或上游最近以 401/403 拒绝过登录态 说明=服务已稳定，开始补做一轮",
+			overdue, rejected, keepaliveOverdueAfter)
 		runKeepaliveOnce("启动补跑", true)
 	}()
 
