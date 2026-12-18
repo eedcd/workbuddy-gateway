@@ -12,6 +12,8 @@
 
 基于腾讯 **CodeBuddy** 协议开发的**纯 Go、零 CGO 依赖、跨平台单二进制**本地 AI 代理网关。默认无 Web UI，全部通过命令行（CLI）完成登录、凭据续期与服务控制；可选开启网页管理台（`-webui`，见下文）。
 
+**发行版标签改为提交哈希**：不再使用递增的 `v1.14.x` 标签。版本号与发行版标签都取打包提交的 7 位短哈希，通过 `-X main.buildVersion` 注入二进制，`version` 子命令、`/health`、网页状态页与 `build-manifest.json` 显示同一值。同一提交重复构建得到同一标签：流水线先核对已有发行版的资产，齐全就跳过，缺了才补传，不再整批覆盖；`main.go` 只保留 `baseVersion` 作为源码直编时的功能基线。
+
 **v1.14.0**：新增配置热生效、全局账号与模型网页开关、凭据 JSON 编辑、端口设置及日志保留/清理。旧配置缺省日志保留天数时不自动删除。请先升级二进制，再添加新增配置字段。
 
 **v1.14.1**：网页凭据页已移除，新增只读定时任务时间页；执行记录来自现有后端日志，无新增调度模块。高频任务日志按分钟汇总，状态变化即时记录。
@@ -1022,11 +1024,13 @@ systemctl restart workbuddy-gateway
 ## version / help
 
 ```bash
-workbuddy-gateway version    # 输出 WorkBuddy Local Gateway vX.Y.Z
+workbuddy-gateway version    # 输出 WorkBuddy Local Gateway v<提交短哈希>
 workbuddy-gateway help       # 输出完整帮助
 workbuddy-gateway -v         # 同 version
 workbuddy-gateway -h         # 同 help
 ```
+
+版本号就是打包提交的 7 位短哈希，与发行版标签、`build-manifest.json` 的 `version` 字段一致，不再按功能递增。用 `build.ps1` 构建或从 Releases 下载的二进制都会带上它；直接用 `go build` 编译源码时没有注入，`version` 退回 `main.go` 里的 `baseVersion` 功能基线，便于区分自制构建与正式发布。
 
 ---
 
@@ -1421,12 +1425,13 @@ cd workbuddy-gateway
 go vet ./...
 go test ./...
 
-# 当前平台
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o workbuddy-gateway .
+# 当前平台（VERSION 为提交短哈希，不注入时 version 显示 baseVersion）
+VERSION=$(git rev-parse --short=7 HEAD)
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.buildVersion=$VERSION" -o workbuddy-gateway .
 
 # 交叉编译示例
-GOOS=linux   GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dist/workbuddy-gateway-linux-amd64 .
-GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dist/workbuddy-gateway-windows-amd64.exe .
+GOOS=linux   GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.buildVersion=$VERSION" -o dist/workbuddy-gateway-linux-amd64 .
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.buildVersion=$VERSION" -o dist/workbuddy-gateway-windows-amd64.exe .
 ```
 
 独立网页和构建脚本回归已集中到 `tests/`：
@@ -1440,10 +1445,11 @@ Go 同包测试统一使用 `snake_case_test.go` 命名，仍位于源码包目�
 PowerShell 一键构建：
 
 ```powershell
-.\build.ps1                         # 检查并构建全部 9 个目标
+.\build.ps1                         # 检查并构建全部 9 个目标，版本取当前提交短哈希
 .\build.ps1 -Only windows           # Windows x86、x64、ARM64
 .\build.ps1 -Only linux             # Linux x86、x64、ARMv7、ARM64
 .\build.ps1 -Only linux -Architecture arm -ArmVersion 6
+.\build.ps1 -BuildVersion 3f9a1c2   # 显式指定版本号，发布流水线使用
 ```
 
 | 系统 | 架构 | 产物 |
@@ -1461,6 +1467,7 @@ PowerShell 一键构建：
 - **Windows ARM32 不受当前 Go 工具链支持**，不能用 ARM64 文件替代。Linux ARM32 可用 `-ArmVersion 5/6/7` 选择，文件名与最低 ARM 版本一致。
 - 默认先运行 `go vet`、`go test`；不受调用者遗留的 `GOOS` / `GOARCH` 影响。各目标使用 `CGO_ENABLED=0`，x64 基线为 `GOAMD64=v1`、ARM64 基线为 `GOARM64=v8.0`。成功或失败后恢复原构建环境和工作目录。
 - 默认输出到 `dist/`，同时生成 `SHA256SUMS`、`build-manifest.json` 与空密钥的 `config.example.json`；校验和覆盖二进制、清单与示例配置。
+- 版本号来自打包提交的 7 位短哈希，通过 `-X main.buildVersion` 注入每个二进制；`build-manifest.json` 记录 `version`、`version_scheme`、`source_commit` 与 `tracked_source_dirty`。`version_scheme` 说明版本号来源：`commit-hash`（取自 git 提交）、`explicit`（`-BuildVersion` 显式指定，发布流水线使用）、`base-version`（无 git 时退回 `main.go` 的功能基线）。可用 `version` 子命令、`/health` 或网页状态页交叉核对；没有 git 又没传 `-BuildVersion` 时不会伪造哈希。
 - `-OutputDir` 必须是项目内的独立子目录；`-Clean` 仅清理已知构建文件，不递归删除目录、配置凭据或其他文件。构建日志写入 `logs/build-YYYY-MM-DD.jsonl`。
 
 ---

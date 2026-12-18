@@ -19,6 +19,9 @@
     清理已知构建产物、清单和示例配置，保留其他文件及子目录。
 .PARAMETER SkipTests
     跳过构建前检查，仅用于已完成检查后的重复构建。
+.PARAMETER BuildVersion
+    构建版本号，默认取打包提交的短哈希（7 位）。发布流水线显式传入，
+    保证标签、二进制内嵌版本与 build-manifest.json 三者一致。
 .EXAMPLE
     .\build.ps1
     .\build.ps1 -Only linux -Architecture arm -ArmVersion 6
@@ -32,7 +35,8 @@ param(
     [string]$ArmVersion = '7',
     [string]$OutputDir = 'dist',
     [switch]$Clean,
-    [switch]$SkipTests
+    [switch]$SkipTests,
+    [string]$BuildVersion = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -112,6 +116,25 @@ function Get-SafeOutputDirectory {
     return $path
 }
 
+function Get-BuildVersion {
+    # 版本号就是打包提交的短哈希，不再使用递增的语义化版本号：
+    # 同一提交重跑得到同一版本，不同提交天然不重名。
+    # 清单里的 version_scheme 记录这个值究竟来自哪里，便于事后核对。
+    if ($BuildVersion.Trim()) {
+        $script:versionScheme = 'explicit'
+        return $BuildVersion.Trim()
+    }
+    if ($commit -ne 'unknown' -and $commit.Length -ge 7) {
+        $script:versionScheme = 'commit-hash'
+        return $commit.Substring(0, 7)
+    }
+    # 没有 git 时退回 main.go 的功能基线，不伪造一个看起来像提交哈希的版本号。
+    $baseMatch = Select-String -LiteralPath (Join-Path $root 'main.go') -Pattern 'baseVersion\s*=\s*"([^"]+)"' | Select-Object -First 1
+    if (-not $baseMatch) { throw '无法确定构建版本：git 不可用，且 main.go 中没有 baseVersion' }
+    $script:versionScheme = 'base-version'
+    return $baseMatch.Matches[0].Groups[1].Value
+}
+
 $failure = $null
 Push-Location -LiteralPath $root
 try {
@@ -120,9 +143,15 @@ try {
         output_directory = $OutputDir; clean = [bool]$Clean; skip_tests = [bool]$SkipTests
     }
     $goCommand = Get-Command go -ErrorAction Stop
-    $versionMatch = Select-String -LiteralPath (Join-Path $root 'main.go') -Pattern 'version\s*=\s*"([^"]+)"' | Select-Object -First 1
-    if (-not $versionMatch) { throw '无法从 main.go 读取版本号' }
-    $version = $versionMatch.Matches[0].Groups[1].Value
+    $commit = 'unknown'
+    $dirty = $null
+    if (Get-Command git -ErrorAction SilentlyContinue) {
+        $commit = (& git rev-parse HEAD 2>$null | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0) { $commit = 'unknown' }
+        $dirty = [bool]((& git status --porcelain --untracked-files=no 2>$null | Out-String).Trim())
+    }
+    # Get-BuildVersion 同时写入 $versionScheme，记录版本号来源。
+    $version = Get-BuildVersion
     $minimumGo = ((Get-Content -LiteralPath (Join-Path $root 'go.mod') | Where-Object { $_ -match '^go\s+' }) -replace '^go\s+', '').Trim()
     foreach ($key in $environmentNames) { Set-BuildEnvironment $key $null }
     Set-BuildEnvironment 'CGO_ENABLED' '0'
@@ -153,7 +182,7 @@ try {
             throw "当前 Go 工具链不支持 $($target.OS)/$($target.Arch)"
         }
     }
-    Write-Host "WorkBuddy Gateway v$version · $toolchain · go.mod 要求 Go $minimumGo"
+    Write-Host "WorkBuddy Gateway v$version（提交 $commit）· $toolchain · go.mod 要求 Go $minimumGo"
     if (-not $SkipTests) {
         $null = Invoke-Go @('vet', './...') 'vet'
         $null = Invoke-Go @('test', './...') 'tests'
@@ -189,7 +218,7 @@ try {
         $temporary = Join-Path $output "$name.$trace.tmp"
         Write-Host "Building $($target.OS)/$($target.Arch) -> $name"
         try {
-            $null = Invoke-Go @('build', '-trimpath', '-buildvcs=false', '-ldflags', '-s -w', '-o', $temporary, '.') "build_$($target.OS)_$($target.Arch)"
+            $null = Invoke-Go @('build', '-trimpath', '-buildvcs=false', '-ldflags', "-s -w -X main.buildVersion=$version", '-o', $temporary, '.') "build_$($target.OS)_$($target.Arch)"
             if (-not (Test-Path -LiteralPath $temporary) -or (Get-Item -LiteralPath $temporary).Length -eq 0) { throw "没有有效产物：$name" }
             Move-Item -LiteralPath $temporary -Destination $path -Force
         } finally {
@@ -216,15 +245,9 @@ try {
     $example = Get-Content -LiteralPath $examplePath -Raw | ConvertFrom-Json
     if ($example.gateway.adminKey -or $example.gateway.apiKey) { throw '示例配置包含密钥，拒绝复制或发布' }
     Copy-Item -LiteralPath $examplePath -Destination (Join-Path $output 'config.example.json') -Force
-    $commit = 'unknown'
-    $dirty = $null
-    if (Get-Command git -ErrorAction SilentlyContinue) {
-        $commit = (& git rev-parse HEAD 2>$null | Out-String).Trim()
-        if ($LASTEXITCODE -ne 0) { $commit = 'unknown' }
-        $dirty = [bool]((& git status --porcelain --untracked-files=no 2>$null | Out-String).Trim())
-    }
     $manifest = [ordered]@{
-        version = $version; source_commit = $commit; tracked_source_dirty = $dirty
+        version = $version; version_scheme = $versionScheme
+        source_commit = $commit; tracked_source_dirty = $dirty
         toolchain = $toolchain; minimum_go = $minimumGo
         built_at = [DateTimeOffset]::Now.ToString('o'); cgo_enabled = $false
         windows_arm32_supported = $false; artifacts = $artifacts

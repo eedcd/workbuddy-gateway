@@ -36,8 +36,25 @@ import (
 	"github.com/skip2/go-qrcode"
 )
 
+// buildVersion 由构建脚本通过 -ldflags "-X main.buildVersion=<提交短哈希>" 注入。
+// 源码直接 go build 时为空，此时退回 baseVersion，避免伪造一个看起来像发行版的版本号。
+var buildVersion = ""
+
+// version 是运行期对外展示的版本标识：注入了构建版本时它就是构建提交哈希，
+// 与发行版标签、build-manifest.json 中的 version 完全一致。
+var version = resolveVersion()
+
+func resolveVersion() string {
+	if v := strings.TrimSpace(buildVersion); v != "" {
+		return v
+	}
+	return baseVersion
+}
+
 const (
-	version = "1.14.48"
+	// baseVersion 是人工维护的功能基线，只用于文档和构建清单说明，
+	// 不再参与发行版标签，也不再随每次发版递增。
+	baseVersion = "1.14.48"
 
 	// 状态快照文件名：serve 后台周期写入，monitor 前台命令实时读取展示
 	statusSnapshotFile  = "workbuddy-status.json"

@@ -77,7 +77,19 @@ try {
     Assert-Build (@($manifest.artifacts | Where-Object { $_.goos -eq 'linux' }).Count -eq 4) 'Linux 目标数错误'
     Assert-Build (@($manifest.artifacts | Where-Object { $_.goarch -eq 'arm' })[0].goarm -eq '7') 'ARM 默认值不是 7'
     Assert-Build (@(Get-Content -LiteralPath (Join-Path $allPath 'SHA256SUMS')).Count -eq 11) '校验和未覆盖全部二进制/清单/示例'
+    Assert-Build ($manifest.version_scheme -eq 'commit-hash') "清单未标注提交哈希版本方案：$($manifest.version_scheme)"
+    Assert-Build ($manifest.version -match '^[0-9a-f]{7}$') "清单版本号不是 7 位提交短哈希：$($manifest.version)"
+    $hashBuilds = @($global:BuildMockCalls | Where-Object { $_.args[0] -eq 'build' })
+    $missingInject = @($hashBuilds | Where-Object { ($_.args -join ' ') -notmatch "-X main\.buildVersion=$($manifest.version)" })
+    Assert-Build ($missingInject.Count -eq 0) '构建命令没有注入 main.buildVersion'
     Write-TestResult 'default-matrix-and-checksums'
+
+    $explicitPath = Join-Path $testRoot 'explicit-version'
+    & $scriptPath -Only linux -Architecture amd64 -SkipTests -BuildVersion '3f9a1c2' -OutputDir $explicitPath
+    $explicitManifest = Get-Content -LiteralPath (Join-Path $explicitPath 'build-manifest.json') -Raw | ConvertFrom-Json
+    Assert-Build ($explicitManifest.version -eq '3f9a1c2') "BuildVersion 未生效：$($explicitManifest.version)"
+    Assert-Build ($explicitManifest.version_scheme -eq 'explicit') "显式版本未标注来源：$($explicitManifest.version_scheme)"
+    Write-TestResult 'explicit-build-version'
 
     $values = @{ GOOS = 'freebsd'; GOARCH = 'arm'; CGO_ENABLED = '1'; GOARM = '6'; GOAMD64 = 'v3'; GO386 = 'softfloat'; GOARM64 = 'v8.2' }
     foreach ($name in $envNames) { [Environment]::SetEnvironmentVariable($name, $values[$name], 'Process') }

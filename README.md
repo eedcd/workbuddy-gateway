@@ -51,6 +51,8 @@ PowerShell：
 .\build.ps1 -Only linux -Architecture amd64
 ```
 
+版本号就是打包提交的 7 位短哈希，由 `build.ps1` 通过 `-X main.buildVersion` 注入，并与发行版标签、`build-manifest.json` 的 `version` 一致；不再按功能递增，同一提交重复构建得到同一标签。直接用 `go build` 编译源码时没有注入，`version` 退回 `main.go` 的 `baseVersion` 功能基线。
+
 Go 单元测试保持与 `package main` 源码同目录，以保留私有函数测试和标准 `go test ./...` 行为；它们不进入生产构建。独立网页与构建脚本测试集中在 `tests/`。完整文档集中在 `docs/`，根目录保留构建入口与配置示例。
 
 本项目仅用于个人学习与技术研究，请遵守上游服务条款。完整安全提示与免责声明见[使用手册](docs/user-guide.md#安全提示)。

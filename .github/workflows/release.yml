@@ -1,10 +1,11 @@
 name: Build and Release
 
-# 提交到 main 或推送 v* 标签时自动构建全部平台二进制并发布 GitHub Release。
+# 提交到 main 或手动触发时构建全部平台二进制并发布 GitHub Release。
+# 发行版标签就是打包提交的短哈希（例如 2026121），不再使用递增版本号：
+# 同一提交重跑得到同一标签，不同提交天然不重名，因此不再需要「标签已存在就覆盖上传」。
 on:
   push:
     branches: [main]
-    tags: ['v*']
   workflow_dispatch:
 
 permissions:
@@ -39,17 +40,14 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $match = Select-String -LiteralPath 'main.go' -Pattern 'version\s*=\s*"([^"]+)"' | Select-Object -First 1
-          if (-not $match) { throw '无法从 main.go 读取版本号' }
-          $version = $match.Matches[0].Groups[1].Value
-          if ('${{ github.ref_type }}' -eq 'tag') {
-            $tag = '${{ github.ref_name }}'
-          } else {
-            $tag = "v$version"
-          }
+          # 版本号与标签都取当前打包提交的短哈希，和 build.ps1 的 -BuildVersion 保持一致。
+          $sha = (& git rev-parse HEAD | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $sha.Length -lt 7) { throw '无法读取当前提交哈希' }
+          $version = $sha.Substring(0, 7)
+          $tag = $version
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          Write-Host "版本 $version，发布标签 $tag"
+          Write-Host "提交 $sha，版本与发布标签 $tag"
 
       - name: Vet and test
         shell: pwsh
@@ -65,7 +63,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          .\build.ps1 -SkipTests -OutputDir dist -Clean
+          .\build.ps1 -SkipTests -OutputDir dist -Clean -BuildVersion '${{ steps.version.outputs.version }}'
           if ($LASTEXITCODE -ne 0) { throw '构建失败' }
           Get-ChildItem -LiteralPath dist | Select-Object Name, Length | Format-Table -AutoSize
 
@@ -128,14 +126,32 @@ jobs:
           set -euo pipefail
           chmod +x dist/workbuddy-gateway-* 2>/dev/null || true
           ls -l dist
+          # 标签由提交哈希生成：同一提交重跑命中同一标签，该发行版必然对应同一份源码，
+          # 因此不再整批覆盖。已有发行版只补缺失资产（上次构建中途失败留下的半成品），
+          # 资产齐全时直接跳过；不同提交的标签永远不会撞名。
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "发行版 $TAG 已存在，覆盖上传资产"
-            gh release upload "$TAG" dist/* --clobber
-          else
-            gh release create "$TAG" dist/* \
-              --title "WorkBuddy Gateway $TAG" \
-              --target "$GITHUB_SHA" \
-              --generate-notes \
-              --latest
+            echo "发行版 $TAG 已存在（同一提交的重复构建），核对资产完整性"
+            existing=$'\n'$(gh release view "$TAG" --json assets --jq '.assets[].name')$'\n'
+            missing=()
+            for file in dist/*; do
+              name=$(basename "$file")
+              case "$existing" in
+                *$'\n'"$name"$'\n'*) ;;
+                *) missing+=("$file") ;;
+              esac
+            done
+            if [ ${#missing[@]} -eq 0 ]; then
+              echo "资产齐全，保留原有发行版，不重新上传"
+            else
+              echo "补齐 ${#missing[@]} 个缺失资产：${missing[*]##*/}"
+              gh release upload "$TAG" "${missing[@]}"
+            fi
+            gh release view "$TAG" --json tagName,name,url,assets --jq '{tag:.tagName,name:.name,url:.url,assets:[.assets[].name]}'
+            exit 0
           fi
+          gh release create "$TAG" dist/* \
+            --title "WorkBuddy Gateway $TAG" \
+            --target "$GITHUB_SHA" \
+            --generate-notes \
+            --latest
           gh release view "$TAG" --json tagName,name,url,assets --jq '{tag:.tagName,name:.name,url:.url,assets:[.assets[].name]}'
