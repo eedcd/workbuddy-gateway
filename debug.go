@@ -102,6 +102,8 @@ type runtimeFileConfig struct {
 		EnableFirstByteRetry *bool `json:"enableFirstByteRetry"`
 		// EmptyResponseRecovery 实验性空正文恢复；默认关闭，允许同账号关思考重发一次。
 		EmptyResponseRecovery bool `json:"emptyResponseRecovery"`
+		// SessionPresence 设备会话上报与心跳；省略时默认开启，显式 false 关闭。
+		SessionPresence *bool `json:"sessionPresence"`
 	} `json:"upstream"`
 	// Models 段可选，用于按模型名做黑白名单控制（大小写不敏感）。
 	Models struct {

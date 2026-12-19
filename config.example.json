@@ -50,7 +50,8 @@
     "transientRetries": 2,
     "streamKeepaliveSeconds": 15,
     "enableFirstByteRetry": true,
-    "emptyResponseRecovery": false
+    "emptyResponseRecovery": false,
+    "sessionPresence": true
   },
   "models": {
     "blocklist": [],

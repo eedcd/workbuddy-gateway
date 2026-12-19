@@ -3264,6 +3264,8 @@ func runServe() {
 	go backgroundTokenRefresher()
 	// 主动续期（保活）：到点刷新全部账号登录凭据，不等访问令牌临近过期
 	go keepaliveLoop()
+	// 设备会话上报与心跳：与官方桌面端一致，登录后登记设备会话并周期心跳
+	go sessionPresenceLoop()
 	go backgroundQuotaRefresher()
 	checkinCtx, stopCheckin := context.WithCancel(configCtx)
 	checkinDone := make(chan struct{})
@@ -3790,29 +3792,41 @@ func upstreamChat(w http.ResponseWriter, r *http.Request, reqID uint64, modelNam
 				continue // 尝试下一个账号
 			}
 
-			// 登录态判定同时看正文与响应头：上游吊销会话时返回
-			// 401 + WWW-Authenticate: Bearer realm="copilot", error="invalid_token",
-			// error_description="Session has been revoked, please login again"，
-			// 正文可能是 HTML 甚至为空，只看正文会漏判。
 			authFailure := isAuthFailureWithHeaders(resp.StatusCode, resp.Header, errStr)
-			// 非账号风控的 11140（如内容审核）保持原样返回，不应通过换号重试。
-			if authFailure || (authRejection && !parseRestrictionEnvelope(errBody).usesCode()) {
-				// 先自愈：强制续期一次，成功就用新凭据重试同一账号。
-				if authFailure && healBudget > 0 && healAccountAfterAuthReject(acc, resp.StatusCode, traceID) {
+			// 登录态判定「先验证、再判定」：任何非风控的 401/403 都先强制续期一次，
+			// 用刷新接口的结果确认登录态；上游吊销会话时通常返回的响应头是
+			// WWW-Authenticate: Bearer realm="copilot", error="invalid_token", ...，
+			// 但正文可能是 HTML 甚至为空、响应头也可能被中间层改写，因此不再只凭
+			// 响应判断，而是以刷新接口的结论为准。
+			// 非账号风控的 11140（如内容审核）保持原样返回，不应通过换号或续期重试。
+			if authRejection && !parseRestrictionEnvelope(errBody).usesCode() {
+				outcome := authHealNotAttempted
+				if healBudget > 0 {
 					healBudget--
+					outcome = healAccountAfterAuthReject(acc, resp.StatusCode, traceID)
+				}
+				switch outcome {
+				case authHealRefreshed:
+					// 续期成功：用新凭据重试同一账号。
 					delete(attempted, acc)
 					log.Printf("[模型鉴权判定] traceId=%s requestId=%d 账号=%s HTTP=%d 结果=强制续期成功，重试同一账号 业务影响=不标记登录失效",
 						traceID, reqID, acc.Path, resp.StatusCode)
 					continue
-				}
-				if authFailure {
+				case authHealRefreshRejected:
+					// refreshAccountToken 已在刷新接口明确拒绝时标记登录失效并写下提醒。
 					lastAccountErr = fmt.Sprintf("上游确认登录失效（HTTP %d），请重新登录", resp.StatusCode)
-					markAccountLoginInvalid(acc, lastAccountErr, traceID)
 					continue
+				case authHealNoRefreshToken:
+					// 没有刷新令牌时无法走刷新验证，只能退回响应信号本身。
+					if authFailure {
+						lastAccountErr = fmt.Sprintf("上游确认登录失效（HTTP %d），请重新登录", resp.StatusCode)
+						markAccountLoginInvalid(acc, lastAccountErr, traceID)
+						continue
+					}
 				}
-				// 无法从正文和响应头确认登录失效（如被中间层改写的 401 页面）：
+				// 没拿到刷新接口的明确结论（节流、临时失败，或缺少刷新令牌且响应信号不明确）：
 				// 本请求换号，但留下拒绝记录，让续期保活对该账号强制续期复核，
-				// 而不是像以前那样什么都不做、任由死令牌一直打上游。
+				// 不把未确认的拒绝记为登录失效。
 				noteAccountAuthReject(acc, resp.StatusCode)
 				lastUnconfirmedStatus = resp.StatusCode
 				log.Printf("[模型鉴权判定] traceId=%s requestId=%d 账号=%s HTTP=%d 结果=未确认登录失效 业务影响=仅本请求跳过该账号，凭据与调度状态不变，已安排续期保活复核",

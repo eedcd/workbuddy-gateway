@@ -483,20 +483,38 @@ func executeWebTool(r *http.Request, traceID, label string, call webToolCall) (m
 		case errors.Is(callErr, errUpstreamAccountRestricted):
 			markAccountRestricted(r, acc, requestIDFor(r), "")
 			return nil, acc, callErr
-		case callErr.authInvalid:
-			if healBudget > 0 && healAccountAfterAuthReject(acc, callErr.status, traceID) {
+		case callErr.noFailover:
+			return nil, acc, callErr
+		case callErr.status == http.StatusUnauthorized || callErr.status == http.StatusForbidden:
+			// 登录态判定「先验证、再判定」：不看响应信号是否明确，先强制续期一次，
+			// 以刷新接口的结果为准。
+			outcome := authHealNotAttempted
+			if healBudget > 0 {
 				healBudget--
+				outcome = healAccountAfterAuthReject(acc, callErr.status, traceID)
+			}
+			switch outcome {
+			case authHealRefreshed:
 				delete(attempted, acc)
 				log.Printf("[%s] traceId=%s 阶段=上游鉴权 账号=%s HTTP=%d 结果=强制续期成功，重试同一账号 业务影响=不标记登录失效",
 					label, traceID, baseNameOf(acc), callErr.status)
 				continue
+			case authHealRefreshRejected:
+				log.Printf("[%s] traceId=%s 阶段=上游鉴权 账号=%s HTTP=%d 结果=刷新接口确认登录失效 业务影响=停止调度并保留凭据，本请求尝试其他账号",
+					label, traceID, baseNameOf(acc), callErr.status)
+				continue
+			case authHealNoRefreshToken:
+				if callErr.authInvalid {
+					markAccountLoginInvalid(acc, "上游确认登录失效，请重新登录", traceID)
+					log.Printf("[%s] traceId=%s 阶段=上游鉴权 账号=%s HTTP=%d 结果=确认登录失效 业务影响=停止调度并保留凭据，本请求尝试其他账号",
+						label, traceID, baseNameOf(acc), callErr.status)
+					continue
+				}
 			}
-			markAccountLoginInvalid(acc, "上游确认登录失效，请重新登录", traceID)
-			log.Printf("[%s] traceId=%s 阶段=上游鉴权 账号=%s HTTP=%d 结果=确认登录失效 业务影响=停止调度并保留凭据，本请求尝试其他账号",
+			noteAccountAuthReject(acc, callErr.status)
+			log.Printf("[%s] traceId=%s 阶段=上游鉴权 账号=%s HTTP=%d 结果=未确认登录失效 业务影响=仅本请求尝试其他账号，凭据与调度状态不变，已安排续期保活复核",
 				label, traceID, baseNameOf(acc), callErr.status)
 			continue
-		case callErr.noFailover:
-			return nil, acc, callErr
 		case callErr.status == http.StatusTooManyRequests:
 			until, ok := parseResetTime(callErr.Error())
 			if !ok {
@@ -504,11 +522,6 @@ func executeWebTool(r *http.Request, traceID, label string, call webToolCall) (m
 			}
 			markCooldown(acc, until, safeDebugError(callErr))
 			log.Printf("[%s] traceId=%s 阶段=上游调用 账号=%s 状态码=429 结果=冷却并切换 原因=%s", label, traceID, baseNameOf(acc), safeDebugError(callErr))
-			continue
-		case callErr.status == http.StatusUnauthorized || callErr.status == http.StatusForbidden:
-			noteAccountAuthReject(acc, callErr.status)
-			log.Printf("[%s] traceId=%s 阶段=上游鉴权 账号=%s HTTP=%d 结果=未确认登录失效 业务影响=仅本请求尝试其他账号，凭据与调度状态不变，已安排续期保活复核",
-				label, traceID, baseNameOf(acc), callErr.status)
 			continue
 		case callErr.status == 0 || (callErr.status >= 500 && callErr.status < 600):
 			log.Printf("[%s] traceId=%s 阶段=上游调用 账号=%s 状态码=%d 结果=临时故障并切换 原因=%s", label, traceID, baseNameOf(acc), callErr.status, safeDebugError(callErr))

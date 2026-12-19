@@ -90,8 +90,9 @@
 - **国内站每日自动签到**：正常运行时每个国内个人账号每天在北京时间 `08:00–09:30` 独立随机签到；`08:00` 后启动或重启时，今天仍待签且未尝试的账号立即开始依次补签，前一请求完成后至少间隔 1 分钟。失败账号仍只在 `09:30–10:00` 重试一次；凭据热加载不直接触发补签，国际站及企业账号跳过。
 - **凭据热加载（免重启）**：默认每 5 秒扫描凭据来源，新增 / 更新 / 删除凭据免重启生效。
 - **登录失效自动停用**：仅在上游明确返回会话或令牌失效时停止调度并写入失效标记，保留凭据文件。普通 401/403 不判为登录失效。判定依据包括响应正文里的 `12153` / `invalid_grant` / `refresh token revoked` 等信号，以及 `WWW-Authenticate` 响应头里的 `invalid_token` / `Session has been revoked`——会话被上游吊销时正文往往只是一段 HTML 或空，只有响应头能说明问题。
-- **拒绝后先自愈再判失效**：模型转发与搜索/抓取遇到已确认的登录态拒绝时，先强制刷新一次凭据并用新 Token 重试同一账号；只有续期本身也被上游拒绝，才把账号标记为「登录失效」。同一账号的自愈有 30 秒节流，一次请求内每个账号最多自愈一次。
-- **未确认的 401/403 会留痕**：正文与响应头都没有吊销信号时仍不改调度状态，但会记录拒绝时间与状态码，让下一次续期保活把这批账号一起复核，不再因为「20 小时内刚续期过」而被跳过。
+- **拒绝后先自愈再判失效**：模型转发、搜索/抓取与设备会话上报遇到 401/403 登录态拒绝时，不论正文是否有失效信号，都先强制刷新一次凭据并用新 Token 重试同一账号；刷新成功即恢复调度，刷新被上游明确拒绝（`12153` / `invalid_grant` 等）才把账号标记为「登录失效」，刷新遇到网络错误或 5xx 保留凭据只记临时失败。同一账号的自愈有 30 秒节流，一次请求内每个账号最多自愈一次。
+- **未确认的 401/403 会留痕**：无刷新令牌、自愈被节流或临时失败时仍不改调度状态，但会记录拒绝时间与状态码，让下一次续期保活把这批账号一起复核，不再因为「20 小时内刚续期过」而被跳过。
+- **设备会话上报与心跳**：登录后向 `/v2/plugin/auth/sessions/report` 上报一次设备（`X-Device-Id` / `X-Channel-Device-Id` / `X-Device-Name` 与可选 `X-Domain`），随后按上游返回的 `next_heartbeat_seconds` 打 `/v2/plugin/auth/sessions/heartbeat`（夹在 10 秒到 3600 秒之间）。设备 ID 首次随机生成并保存在 `<凭据文件>.session-device.json`，可用环境变量 `WORKBUDDY_DEVICE_ID` / `WORKBUDDY_DEVICE_NAME` 覆盖。上报被拒绝时同样先续期验证再判定；可用 `upstream.sessionPresence:false` 关闭。
 - **后台自动续期**：每 5 分钟检查 Token，距过期不足 15 分钟自动刷新并写回凭据文件；另可按 `-keepalive-hours` 在固定时刻主动刷新全部账号（默认每天 22:00），避免长期空闲账号静默失效。
 - **流式分片规范化**：把上游每个分片携带的 `finish_reason:""` 归一化为 `null`，避免 Anthropic 翻译层误判 `stop_reason` 导致工具不执行。
 - **工具调用序列自愈**：出站前按 `tool_call_id` 修复并行调用中夹入 message 的历史结构，合并 Responses API 拆散的并行调用，并删除无配对调用、孤儿或重复结果，避免国际站返回 `11148 tool_call_sequence_broken`。
@@ -647,7 +648,8 @@ workbuddy-gateway serve -models-refresh 0
     "transientRetries": 2,
     "streamKeepaliveSeconds": 15,
     "enableFirstByteRetry": true,
-    "emptyResponseRecovery": false
+    "emptyResponseRecovery": false,
+    "sessionPresence": true
   }
 }
 ```
@@ -662,6 +664,7 @@ workbuddy-gateway serve -models-refresh 0
 | SSE 心跳 | 15 秒 | `upstream.streamKeepaliveSeconds` 可覆盖；省略或非正数使用默认值。等待首个有效 data 期间发送 `: keepalive` 注释，首个有效 data 后停止 |
 | 首字节前重放 | 开启 | `upstream.enableFirstByteRetry` 可显式设为 `false` 关闭。仅在客户端未收到任何有效 data、错误属于瞬时网络故障或上游空闲超时、且重放预算未用尽时，重新走账号池发一次 |
 | 实验性空正文恢复 | 关闭 | `upstream.emptyResponseRecovery:true` 允许国内 DeepSeek flash 在思考耗尽预算且没有正文或工具时，同账号、同模型关思考重发一次；可能额外计费，详见[恢复说明](outbound-compatibility.md#实验性空正文恢复) |
+| 设备会话上报 | 开启 | `upstream.sessionPresence:false` 可关闭。托管请求的设备身份与心跳，详见上文「设备会话上报与心跳」 |
 | 重放上限 | 1 次 | 已下发任何有效 data、客户端主动取消、扫描器错误或非网络错误一律不重放 |
 
 心跳是标准 SSE 注释，不会产生伪 token。重放可能额外消耗一次上游额度，但不会向客户端
@@ -1057,7 +1060,7 @@ workbuddy-gateway serve -auth-dir ./auths
 
 - **轮询**：请求按 round-robin 在可用账号间分发。
 - **429 冷却**：`6004` 只冷却触发模型；无法归因到模型的 429 才进入账号级冷却，冷却到期自动恢复。
-- **登录失效**：上游明确返回 `12153` / `invalid_grant` / `refresh token revoked` 等失效信号时，停止调度并写 `*.disabled` 标记，保留凭据文件。HTML、空响应或无明确失效信号的 401/403 不会停用账号；模型转发可以在本次请求内尝试其他可用账号。
+- **登录失效**：遇到 401/403 登录态拒绝先强制刷新一次凭据并重试；刷新被上游明确拒绝（`12153` / `invalid_grant` / `refresh token revoked`）或没有刷新令牌且正文/响应头已确认吊销时，停止调度并写 `*.disabled` 标记，保留凭据文件。刷新临时失败时不标记登录失效，只记录拒绝时间等待续期保活复核；模型转发可以在本次请求内尝试其他可用账号。
 - **额度耗尽**：`剩余=0` 标记「付费耗尽」，仍可服务已确认免费的模型。
 - **热加载**：默认每 5 秒扫描，新增 / 更新 / 删除凭据免重启。解析失败会在下轮重试；同一文件的相同错误不会每次扫描都重复写入明细。
 - **并发控制**：默认同一凭据账号最多同时处理 4 条模型请求，全局不限。所有模型 API 共用下述限额，凭据维护仍使用独占保护，不会因放开模型并发而同时刷新令牌。

@@ -398,6 +398,9 @@ func applyRuntimeConfig(c runtimeFileConfig, hot bool, trace string) error {
 	previousProfile := officialRequests.Load()
 	setRequestProfile(profile)
 	emptyResponseRecovery.Store(c.Upstream.EmptyResponseRecovery)
+	sessionPresence := c.Upstream.SessionPresence == nil || *c.Upstream.SessionPresence
+	sessionPresenceEnabled.Store(sessionPresence)
+	log.Printf("[会话上报配置] traceId=%s 启用=%t 说明=登录后向官方会话接口上报设备并周期心跳；upstream.sessionPresence 省略时默认开启", trace, sessionPresence)
 	log.Printf("[空正文恢复配置] traceId=%s 实验功能=true 启用=%t 说明=默认关闭；开启后同账号同模型最多关思考重发一次，可能额外计费；首段正文出现前缓冲推理文本",
 		trace, c.Upstream.EmptyResponseRecovery)
 	// 未配置 upstream.requestProfile 时会回退 legacy，出站请求体因此不压缩。

@@ -133,6 +133,7 @@ func taskViewDefinitions() []scheduledTaskView {
 		{ID: "quota_scan", Name: "额度及套餐查询", Schedule: "每5分钟；启动/事件可能提前触发", Enabled: true, IntervalSeconds: 300},
 		{ID: "daily_checkin", Name: "每日签到", Schedule: "每日上午随机时间签到", Enabled: true},
 		{ID: "model_catalog", Name: "模型目录刷新", Schedule: fmt.Sprintf("每%d分钟；启动/事件可能提前触发", cfg.ModelsRefresh), Enabled: cfg.ModelsRefresh > 0, IntervalSeconds: int64(cfg.ModelsRefresh) * 60},
+		{ID: "session_presence", Name: "设备会话上报与心跳", Schedule: "每5秒检查；登录后上报一次设备，随后按上游返回间隔心跳", Enabled: sessionPresenceEnabled.Load(), IntervalSeconds: int64(sessionPresenceTick / time.Second)},
 		{ID: "price_probe", Name: "模型价格探测", Schedule: "仅-allow-price-probes开启；启动后20秒；随后2或30分钟；单模型12小时限制", Enabled: cfg.automaticPriceProbesAllowed()},
 		{ID: "log_cleanup", Name: "过期日志清理", Schedule: fmt.Sprintf("每小时；保留%d天，规则变化会提前执行", logRetentionDays.Load()), Enabled: logRetentionDays.Load() > 0, IntervalSeconds: 3600},
 	}

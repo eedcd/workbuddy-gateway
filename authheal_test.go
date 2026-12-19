@@ -73,8 +73,8 @@ func TestHealAfterAuthRejectRefreshesCredential(t *testing.T) {
 		return 200, `{"code":0,"data":{"accessToken":"healed-access","refreshToken":"healed-refresh","expiresIn":3600}}`
 	})
 	acc := newTestAccount(t, "stale-access", "stale-refresh")
-	if !healAccountAfterAuthReject(acc, http.StatusUnauthorized, "heal-test") {
-		t.Fatal("续期应成功，自愈应返回 true")
+	if got := healAccountAfterAuthReject(acc, http.StatusUnauthorized, "heal-test"); got != authHealRefreshed {
+		t.Fatalf("续期应成功，自愈结果=%v，期望 authHealRefreshed", got)
 	}
 	if acc.Auth.Auth.AccessToken != "healed-access" {
 		t.Fatalf("凭据未刷新: %s", acc.Auth.Auth.AccessToken)
@@ -94,8 +94,8 @@ func TestHealAfterAuthRejectFailsWhenRefreshRejected(t *testing.T) {
 		return 401, `{"code":12153,"msg":"invalid_grant: Token is not active"}`
 	})
 	acc := newTestAccount(t, "access", "refresh")
-	if healAccountAfterAuthReject(acc, http.StatusUnauthorized, "heal-test") {
-		t.Fatal("续期被拒时不应报告自愈成功")
+	if got := healAccountAfterAuthReject(acc, http.StatusUnauthorized, "heal-test"); got != authHealRefreshRejected {
+		t.Fatalf("续期被拒时自愈结果=%v，期望 authHealRefreshRejected", got)
 	}
 	if !acc.AuthInvalid || !acc.Disabled {
 		t.Fatal("续期被明确拒绝应标记登录失效")
@@ -109,8 +109,8 @@ func TestHealAfterAuthRejectFailsWhenRefreshRejected(t *testing.T) {
 func TestHealAfterAuthRejectWithoutRefreshToken(t *testing.T) {
 	chdirTemp(t)
 	acc := &Account{Path: "no-refresh.json", Auth: &StoredAuth{Edition: "cn", Auth: StoredTokens{AccessToken: "only-access"}}}
-	if healAccountAfterAuthReject(acc, http.StatusUnauthorized, "heal-test") {
-		t.Fatal("缺少刷新令牌时不应报告自愈成功")
+	if got := healAccountAfterAuthReject(acc, http.StatusUnauthorized, "heal-test"); got != authHealNoRefreshToken {
+		t.Fatalf("缺少刷新令牌时自愈结果=%v，期望 authHealNoRefreshToken", got)
 	}
 	if acc.LastAuthRejectAt == 0 || acc.LastAuthRejectStatus != http.StatusUnauthorized {
 		t.Fatal("缺少刷新令牌也应记录上游拒绝")
@@ -127,8 +127,8 @@ func TestHealAfterAuthRejectThrottles(t *testing.T) {
 	})
 	acc := newTestAccount(t, "access", "refresh")
 	acc.LastAuthRejectAt = time.Now().Unix()
-	if healAccountAfterAuthReject(acc, http.StatusUnauthorized, "heal-test") {
-		t.Fatal("节流窗口内不应自愈")
+	if got := healAccountAfterAuthReject(acc, http.StatusUnauthorized, "heal-test"); got != authHealThrottled {
+		t.Fatalf("节流窗口内自愈结果=%v，期望 authHealThrottled", got)
 	}
 	if calls != 0 {
 		t.Fatalf("节流窗口内不应请求刷新接口，实际调用 %d 次", calls)
@@ -387,5 +387,110 @@ func TestModelChatMarksInvalidOnlyWhenRefreshRejected(t *testing.T) {
 	}
 	if _, err := os.Stat(markerPath(acc.Path)); err != nil {
 		t.Fatalf("应写入失效标记: %v", err)
+	}
+}
+
+// 端到端：401 页面既没有正文信号也没有响应头时，仍然先续期验证；续期成功就
+// 用新凭据重试同一账号并成功，不把未确认的拒绝记为登录失效。
+func TestModelChatVerifiesPlainHTML401BeforeJudging(t *testing.T) {
+	setRecoveryTestConfig(t, true, "official")
+	useRecoveryAccount(t)
+	acc := accounts[0]
+	acc.Path = "workbuddy-plain401.json"
+	sa := &StoredAuth{Edition: "cn", Auth: StoredTokens{
+		AccessToken:  "revoked-access",
+		RefreshToken: "valid-refresh",
+		ExpiresAt:    time.Now().Add(time.Hour).Unix(),
+	}}
+	if err := saveAuthTo(acc.Path, sa); err != nil {
+		t.Fatal(err)
+	}
+	acc.Auth = sa
+	rrIndex = 0
+
+	var chatCalls, refreshCalls int
+	cfg.HttpClient = &http.Client{Transport: retryTransportFunc(func(req *http.Request) (*http.Response, error) {
+		respond := func(status int, body string, header http.Header) (*http.Response, error) {
+			if header == nil {
+				header = make(http.Header)
+			}
+			return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(strings.NewReader(body))}, nil
+		}
+		switch {
+		case strings.HasSuffix(req.URL.Path, "/v2/plugin/auth/token/refresh"):
+			refreshCalls++
+			return respond(http.StatusOK, `{"code":0,"data":{"accessToken":"healed-access","refreshToken":"healed-refresh","expiresIn":3600}}`, nil)
+		case strings.HasSuffix(req.URL.Path, "/billing/meter/get-user-resource-summary"):
+			return respond(http.StatusOK, `{"code":0,"data":{"Packages":[]}}`, nil)
+		default:
+			chatCalls++
+			if req.Header.Get("Authorization") == "Bearer healed-access" {
+				return respond(http.StatusOK, recoverySuccessSSE(), nil)
+			}
+			return respond(http.StatusUnauthorized, "<html><body>401 Authorization Required</body></html>", nil)
+		}
+	})}
+
+	w := serveRecoveryTest(t, "/v1/chat/completions", false, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("HTTP=%d body=%s", w.Code, w.Body.String())
+	}
+	if chatCalls != 2 || refreshCalls != 1 {
+		t.Fatalf("上游调用 chat=%d refresh=%d，期望先续期验证再重试同一账号", chatCalls, refreshCalls)
+	}
+	if acc.Disabled || acc.AuthInvalid {
+		t.Fatal("续期成功时不应把账号标记为登录失效")
+	}
+	if acc.Auth.Auth.AccessToken != "healed-access" {
+		t.Fatalf("凭据未更新: %s", acc.Auth.Auth.AccessToken)
+	}
+}
+
+// 端到端：刷新接口临时失败时登录态未获确认，账号保持可调度，不写失效标记。
+func TestModelChatTransientRefreshKeepsAccountSchedulable(t *testing.T) {
+	setRecoveryTestConfig(t, true, "official")
+	useRecoveryAccount(t)
+	acc := accounts[0]
+	acc.Path = "workbuddy-transient401.json"
+	sa := &StoredAuth{Edition: "cn", Auth: StoredTokens{
+		AccessToken:  "revoked-access",
+		RefreshToken: "valid-refresh",
+		ExpiresAt:    time.Now().Add(time.Hour).Unix(),
+	}}
+	if err := saveAuthTo(acc.Path, sa); err != nil {
+		t.Fatal(err)
+	}
+	acc.Auth = sa
+	rrIndex = 0
+
+	var refreshCalls int
+	cfg.HttpClient = &http.Client{Transport: retryTransportFunc(func(req *http.Request) (*http.Response, error) {
+		respond := func(status int, body string) (*http.Response, error) {
+			return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+		}
+		switch {
+		case strings.HasSuffix(req.URL.Path, "/v2/plugin/auth/token/refresh"):
+			refreshCalls++
+			return respond(500, `{"code":500,"msg":"upstream busy"}`)
+		default:
+			return respond(401, "<html><body>401 Authorization Required</body></html>")
+		}
+	})}
+
+	w := serveRecoveryTest(t, "/v1/chat/completions", false, nil)
+	if w.Code == http.StatusOK {
+		t.Fatalf("上游持续 401 时不应返回 200: %s", w.Body.String())
+	}
+	if refreshCalls != 1 {
+		t.Fatalf("refresh=%d，期望先续期验证一次", refreshCalls)
+	}
+	if acc.Disabled || acc.AuthInvalid {
+		t.Fatal("刷新临时失败不应标记登录失效")
+	}
+	if acc.LastAuthRejectAt == 0 {
+		t.Fatal("应留下拒绝记录供续期保活复核")
+	}
+	if _, err := os.Stat(markerPath(acc.Path)); !os.IsNotExist(err) {
+		t.Fatal("未确认登录失效时不应写入失效标记")
 	}
 }

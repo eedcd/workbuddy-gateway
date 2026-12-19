@@ -38,7 +38,7 @@ func TestTaskLogAggregationNoFalseSuccessOrCrossProcess(t *testing.T) {
 		{Task: "daily_checkin", Phase: "scheduled", PID: pid, At: at - 30000, NextAt: at - 1000},
 	}
 	rows := aggregateTaskViews(events, now, pid, at-60000, scheduledTaskEvent{})
-	if len(rows) != 11 {
+	if len(rows) != 12 {
 		t.Fatalf("任务数=%d", len(rows))
 	}
 	quota := taskByID(t, rows, "quota_scan")
