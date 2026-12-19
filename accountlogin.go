@@ -251,13 +251,24 @@ func (s *loginSession) run(ctx context.Context, targetPath string, pollHeaders f
 			if acctRaw, _, errAcct := doJSON(s.client, http.MethodGet, s.prof.loginAcctURL(s.state), acctHeaders, nil); errAcct == nil {
 				_ = json.Unmarshal(acctRaw, &acct)
 			}
+			now := time.Now()
+			refreshExpiresAt := int64(0)
+			if tok.RefreshExpiresIn > 0 {
+				refreshExpiresAt = now.Add(time.Duration(tok.RefreshExpiresIn) * time.Second).Unix()
+			}
+			// 刚扫码拿到的凭据就是最新的，刷新令牌链此刻正由本会话持有，因此把
+			// LastRefreshTime 记为现在。不写它会让续期保活把账号当成「从未续期」，
+			// 进程启动 90 秒后的启动补跑立刻强制刷新一次，白白轮换令牌链，把同一
+			// 账号的其它会话（桌面端、别的网关实例）一起打死。
 			sa := &StoredAuth{
 				Edition: s.prof.Key,
 				Auth: StoredTokens{
-					AccessToken:  tok.AccessToken,
-					RefreshToken: tok.RefreshToken,
-					ExpiresAt:    time.Now().Add(time.Duration(tok.ExpiresIn) * time.Second).Unix(),
-					Domain:       tok.Domain,
+					AccessToken:      tok.AccessToken,
+					RefreshToken:     tok.RefreshToken,
+					ExpiresAt:        now.Add(time.Duration(tok.ExpiresIn) * time.Second).Unix(),
+					Domain:           tok.Domain,
+					RefreshExpiresAt: refreshExpiresAt,
+					LastRefreshTime:  now.Unix(),
 				},
 				Account: StoredAccount{UID: acct.UID, EnterpriseID: acct.EnterpriseID, Nickname: acct.Nickname},
 			}

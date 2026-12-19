@@ -1030,12 +1030,18 @@ func loadAccountFile(path string) (*StoredAuth, error) {
 }
 
 // isCredentialFile 判断自动发现模式下文件名是否为凭据文件。
-// 排除运行时产物：workbuddy-status.json（monitor 状态快照）等。
+// 排除运行时产物：workbuddy-status.json（monitor 状态快照）、
+// workbuddy.json.session-device.json（设备会话上报用的辅助文件）等。
+// 辅助文件也以 workbuddy 开头、以 .json 结尾，若被当成凭据，凭据重载每轮都会
+// 报一次「凭据文件缺少 AccessToken」。
 func isCredentialFile(name string) bool {
 	if !strings.HasPrefix(name, "workbuddy") || !strings.HasSuffix(name, ".json") {
 		return false
 	}
-	return name != statusSnapshotFile
+	if name == statusSnapshotFile || strings.HasSuffix(name, sessionDeviceIDSuffix) {
+		return false
+	}
+	return true
 }
 
 // collectConfiguredAuthPaths 解析应加载的凭据路径列表：

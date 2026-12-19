@@ -176,16 +176,17 @@ func sessionPresenceAccount(t sessionPresenceTarget, now time.Time) {
 	sessionPresenceMu.Unlock()
 
 	if action == "report" {
-		ok := sessionPresenceReport(t, deviceID, deviceName)
+		next, ok := sessionPresenceReport(t, deviceID, deviceName, heartbeat)
 		sessionPresenceMu.Lock()
 		if ok {
 			st.reported = true
 			st.failures = 0
 			st.nextReportAt = time.Time{}
-			if st.heartbeat <= 0 {
-				st.heartbeat = sessionHeartbeatDefault
+			if next <= 0 {
+				next = sessionHeartbeatDefault
 			}
-			st.nextHeartbeatAt = now.Add(st.heartbeat)
+			st.heartbeat = next
+			st.nextHeartbeatAt = now.Add(next)
 		} else {
 			st.failures++
 			st.nextReportAt = now.Add(sessionPresenceBackoff(sessionReportRetryBase, st.failures))
@@ -303,9 +304,19 @@ func persistSessionDeviceIdentity(path, deviceID, deviceName, fingerprint string
 	}
 }
 
-// sessionPresenceReport 发送一次设备会话上报，返回上游是否接受（2xx）。
-func sessionPresenceReport(t sessionPresenceTarget, deviceID, deviceName string) bool {
-	return sessionPresenceCall(t, deviceID, deviceName, sessionReportPath, "上报", func(data json.RawMessage) bool { return true })
+// sessionPresenceReport 发送一次设备会话上报，返回下次心跳间隔与上游是否接受
+// （2xx）。上报响应里同样带 next_heartbeat_seconds，采纳它才能第一次心跳就按
+// 服务端要求的节奏走；否则只能退回固定的默认间隔，形成机器特征。
+func sessionPresenceReport(t sessionPresenceTarget, deviceID, deviceName string, current time.Duration) (time.Duration, bool) {
+	next := current
+	if next <= 0 {
+		next = sessionHeartbeatDefault
+	}
+	ok := sessionPresenceCall(t, deviceID, deviceName, sessionReportPath, "上报", func(data json.RawMessage) bool {
+		next = parseSessionHeartbeatInterval(data, next)
+		return true
+	})
+	return next, ok
 }
 
 // sessionPresenceHeartbeat 发送一次心跳，并按响应里的 next_heartbeat_seconds
